@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field, asdict
 from typing import Callable, Iterable, Optional, Sequence
@@ -140,6 +141,10 @@ class LabelStore:
     def __init__(self, path: str):
         self.path = path
         self.boxes: list = []
+        # Videos (``source_of``) the model is only ever checked on. Empty until
+        # the first dataset is built or the user picks them; then it stays, so
+        # one training run can be compared with the next.
+        self.held_out: list = []
 
     # ── persistence ──────────────────────────────────────────────────────
 
@@ -150,6 +155,7 @@ class LabelStore:
             with open(self.path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
             self.boxes = [LabelledBox.from_json(d) for d in data.get("boxes", [])]
+            self.held_out = [str(s) for s in data.get("held_out", [])]
         except Exception as exc:
             print(f"[labels] unreadable store ({exc}); starting empty")
         return self
@@ -157,6 +163,8 @@ class LabelStore:
     def save(self) -> None:
         os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
         payload = {"boxes": [b.to_json() for b in self.boxes]}
+        if self.held_out:
+            payload["held_out"] = sorted(self.held_out)
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2)
@@ -291,6 +299,97 @@ def split_segments(groups: Sequence, val_fraction: float = DEFAULT_VAL_FRACTION,
     return (train, val)
 
 
+# With at least this many videos, whole videos are held back (see below).
+MIN_SOURCES_TO_HOLD_OUT = 5
+
+
+def source_of(video: str) -> str:
+    """Which video a labelled file was cut from, by its name.
+
+    Clips cut from one video share its scene, cast and camera, so for judging a
+    model they are one video. ``v001__00005000`` is a taught project's sample.
+    """
+    from modules.teach.benchmark import group_of
+    return re.sub(r"__\d+$", "", group_of(video))
+
+
+def split_by_source(groups: Sequence, val_fraction: float = DEFAULT_VAL_FRACTION,
+                    seed: int = 0) -> tuple:
+    """Hold back whole videos when there are enough of them. → (train, val)
+
+    Segments of one video on both sides make the score flattering: on one real
+    dataset 99% of the pictures a model was checked on came from videos it had
+    trained on. A video is never held back when it is the only one showing some
+    class, and with too few videos this is ``split_segments``.
+    """
+    import random
+
+    groups = list(groups)
+    by_source: dict = {}
+    for group in groups:
+        by_source.setdefault(source_of(group[0].video), []).append(group)
+    if len(by_source) < MIN_SOURCES_TO_HOLD_OUT or val_fraction <= 0:
+        return split_segments(groups, val_fraction=val_fraction, seed=seed)
+
+    size = {s: len({(b.video, b.time) for g in gs for b in g}) for s, gs in by_source.items()}
+    shows = {s: {b.class_name for g in gs for b in g if not b.is_negative}
+             for s, gs in by_source.items()}
+    left = {}
+    for names in shows.values():
+        for name in names:
+            left[name] = left.get(name, 0) + 1
+    wanted, held, held_back = val_fraction * sum(size.values()), 0, set()
+    order = sorted(by_source)
+    random.Random(seed).shuffle(order)
+    for source in order:
+        if held >= wanted:
+            break
+        if held + size[source] > 1.5 * wanted or any(left[n] < 2 for n in shows[source]):
+            continue
+        held_back.add(source)
+        held += size[source]
+        for name in shows[source]:
+            left[name] -= 1
+    if not held_back:
+        return split_segments(groups, val_fraction=val_fraction, seed=seed)
+    train = [g for g in groups if source_of(g[0].video) not in held_back]
+    val = [g for g in groups if source_of(g[0].video) in held_back]
+    return (train, val)
+
+
+def split_store(store: LabelStore, val_fraction: float = DEFAULT_VAL_FRACTION,
+                seed: int = 0) -> tuple:
+    """The split of a store's usable labels. → (train groups, val groups)
+
+    The store's own held-out videos when it has them, whatever has been added
+    since; otherwise ``split_by_source``.
+    """
+    groups = segments(store.accepted() + store.negatives())
+    held = set(store.held_out)
+    if held:
+        val = [g for g in groups if source_of(g[0].video) in held]
+        train = [g for g in groups if source_of(g[0].video) not in held]
+        if val and train:
+            return (train, val)
+    return split_by_source(groups, val_fraction=val_fraction, seed=seed)
+
+
+def freeze_split(store: LabelStore, train_groups: Sequence, val_groups: Sequence) -> None:
+    """Remember the held-out videos the first time they are used."""
+    if store.held_out or not val_groups:
+        return
+    trained = {source_of(g[0].video) for g in train_groups}
+    held = {source_of(g[0].video) for g in val_groups}
+    if held & trained:
+        return                          # pieces of videos, not whole ones
+    store.held_out = sorted(held)
+    if os.path.exists(store.path):
+        # Onto what is on disk now: a review window may have saved since.
+        fresh = LabelStore(store.path).load()
+        fresh.held_out = store.held_out
+        fresh.save()
+
+
 # ── COCO assembly ────────────────────────────────────────────────────────
 
 def coco_document(boxes: Sequence, class_names: Sequence,
@@ -365,9 +464,8 @@ def build_dataset(store: LabelStore, out_dir: str,
     if not class_names:
         raise ValueError("No accepted labels — nothing to build a dataset from")
 
-    usable = store.accepted() + store.negatives()
-    train_groups, val_groups = split_segments(
-        segments(usable), val_fraction=val_fraction, seed=seed)
+    train_groups, val_groups = split_store(store, val_fraction=val_fraction, seed=seed)
+    freeze_split(store, train_groups, val_groups)
 
     splits = {
         "train": [b for group in train_groups for b in group],

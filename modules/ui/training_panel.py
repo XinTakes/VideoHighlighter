@@ -31,7 +31,8 @@ import os
 import re
 from typing import Optional
 
-from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QThread, QTimer, Qt, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QMessageBox,
     QProgressBar, QPushButton, QSpinBox, QVBoxLayout, QWidget,
@@ -149,9 +150,11 @@ class ObjectTrainingWorker(QObject):
                     f"Learning... round {update.epoch} of {update.total_epochs}"
                     + (f", about {left} left" if left else "")))
 
+            run_dir, previous = next_run(self._work_dir)
             result = train(
                 dataset_dir=dataset_dir,
-                output_dir=os.path.join(self._work_dir, "checkpoint"),
+                output_dir=run_dir,
+                previous_weights=previous,
                 epochs=self._epochs,
                 batch_size=self._batch_size,
                 size=self._size,
@@ -164,7 +167,12 @@ class ObjectTrainingWorker(QObject):
             stage = "saving the model"
             self.stage.emit(3)
             self.progress.emit(98, "Saving the model...")
-            exported = install(result.weights_path, dest_dir=self._dest_dir)
+            # A clearly worse model is not put in place of the one before it.
+            worse = (result.comparison or {}).get("verdict") == "worse"
+            exported = install(previous if worse else result.weights_path,
+                               dest_dir=self._dest_dir)
+            if not worse:
+                keep_run(run_dir)
             _record_speed(
                 result, self._size, extract_per_frame,
                 # setup + export; skipped on a first run, whose download would skew it
@@ -175,6 +183,8 @@ class ObjectTrainingWorker(QObject):
             exported.best_val_loss = result.best_val_loss
             exported.last_round = history[-1] if history else None
             exported.device = result.device
+            exported.report_path = result.report_path
+            exported.comparison = result.comparison
             self.progress.emit(100, "Done.")
             self.finished.emit(exported)
 
@@ -186,6 +196,34 @@ class ObjectTrainingWorker(QObject):
             import traceback
             traceback.print_exc()
             self.error.emit(f"Failed while {stage}: {exc}")
+
+
+def runs_dir(store_path: str) -> str:
+    """Where a set of examples keeps its training runs, one folder each."""
+    return os.path.join(os.path.dirname(os.path.abspath(store_path)), "training_run", "runs")
+
+
+def next_run(work_dir: str) -> tuple:
+    """(folder for this run, weights of the model it should improve on or "")."""
+    root = os.path.join(work_dir, "runs")
+    os.makedirs(root, exist_ok=True)
+    done = [int(n) for n in os.listdir(root) if n.isdigit()]
+    previous = ""
+    try:
+        with open(os.path.join(root, "current.txt"), encoding="utf-8") as fh:
+            previous = os.path.join(root, fh.read().strip())
+        previous = next(os.path.join(previous, n) for n in sorted(os.listdir(previous))
+                        if n.endswith(".pth"))
+    except (OSError, StopIteration):
+        previous = ""
+    return os.path.join(root, f"{max(done, default=0) + 1:03d}"), previous
+
+
+def keep_run(run_dir: str) -> None:
+    """This run's model is the installed one, and what the next is compared with."""
+    with open(os.path.join(os.path.dirname(run_dir), "current.txt"), "w",
+              encoding="utf-8") as fh:
+        fh.write(os.path.basename(run_dir))
 
 
 def _record_speed(result, size: str, extract_per_frame=None, fixed_seconds=None) -> None:
@@ -269,9 +307,9 @@ class ObjectTrainingSection(QWidget):
     model_installed = Signal(object)     # ExportResult, for the host to react to
     _device_found = Signal(str, str)     # from the probe thread: device, name
 
-    # Deliberately modest defaults. A first run should finish while somebody is
-    # still interested in it; the advanced section is there for the second one.
-    DEFAULT_EPOCHS = 30
+    # The most rounds it may take: a run stops by itself once it no longer gets
+    # better at finding things. Fewer than this left it half taught.
+    DEFAULT_EPOCHS = 100
     DEFAULT_BATCH = 8
 
     def __init__(self, parent=None, store_path: str = ""):
@@ -325,11 +363,25 @@ class ObjectTrainingSection(QWidget):
             "size, so they arrive needing review rather than accepted.")
         self.import_btn.clicked.connect(self._import_labeler)
         source_row.addWidget(self.import_btn)
+        self.import_folder_btn = QPushButton("Import a folder...")
+        self.import_folder_btn.setToolTip(
+            "Read every labeller export in a folder as one set of examples. The "
+            "check then helps you give the clicked points real boxes.")
+        self.import_folder_btn.clicked.connect(self._import_folder)
+        source_row.addWidget(self.import_folder_btn)
         root.addLayout(source_row)
 
         self.counts_label = QLabel("")
         self.counts_label.setWordWrap(True)
         root.addWidget(self.counts_label)
+
+        self.health_btn = QPushButton("Check the examples")
+        self.health_btn.setToolTip(
+            "Look for what usually makes a model weak: too few videos, no empty "
+            "pictures, boxes of one size, classes always marked together.")
+        self.health_btn.clicked.connect(self._check_examples)
+        self.health_btn.setEnabled(False)
+        root.addWidget(self.health_btn, 0, Qt.AlignLeft)
 
         # -- advanced, folded: the point is that nobody has to open it --
         advanced = CollapsibleSection("Advanced", settings_key="training/advanced")
@@ -408,6 +460,14 @@ class ObjectTrainingSection(QWidget):
         self.watch_btn.setVisible(False)
         root.addWidget(self.watch_btn)
 
+        self.report_btn = QPushButton("What does it mix up?")
+        self.report_btn.setToolTip(
+            "Open the report on the finished model: what it gets right, what it "
+            "confuses, and what it finds where there is nothing.")
+        self.report_btn.clicked.connect(self._open_report)
+        self.report_btn.setVisible(False)
+        root.addWidget(self.report_btn)
+
         # Asked once the model has worked for the person, never before, and
         # never automatically: sharing is their decision, made in the wizard.
         self.share_box = QWidget()
@@ -450,6 +510,8 @@ class ObjectTrainingSection(QWidget):
         self.store_label.setStyleSheet("")
         counts = store.counts()
         pending = len(store.pending())
+        # First guesses are confirmed in that window, so they open it too.
+        self.health_btn.setEnabled(bool(counts or pending))
 
         if counts:
             described = ", ".join(f"{name} ({n})" for name, n in sorted(counts.items()))
@@ -475,6 +537,35 @@ class ObjectTrainingSection(QWidget):
             self.train_btn.setEnabled(False)
             self._frames = (0, 0)
             self.estimate_label.setText("")
+
+    def _check_examples(self) -> None:
+        """What is wrong with the labels, each with the button that fixes it."""
+        try:
+            from modules.ui.label_fixer import LabelFixer
+            self._fixer = LabelFixer(self._store_path, runs_dir(self._store_path), self)
+        except Exception as exc:            # noqa: BLE001
+            self._say(f"Could not check the examples: {exc}", THEME.danger)
+            return
+        self._fixer.changed.connect(lambda: self._load_store(self._store_path))
+        self._fixer.show()
+
+    def _import_folder(self) -> None:
+        from modules.ui.label_fixer import import_folder
+        try:
+            said = import_folder(self, self._load_store)
+        except FileExistsError:
+            self._say("Examples with that name are already there. Choose them, or give "
+                      "these another name.", THEME.warning)
+        except (OSError, ValueError) as exc:
+            self._say(f"Could not import that folder: {exc}", THEME.danger)
+        else:
+            if said:
+                self._say(said, THEME.success)
+
+    def _open_report(self) -> None:
+        path = getattr(self._last_export, "report_path", "")
+        if path:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     def _import_labeler(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -678,12 +769,19 @@ class ObjectTrainingSection(QWidget):
         self.cancel_btn.setVisible(running)
         self.progress_bar.setVisible(running)
         self.import_btn.setEnabled(not running)
+        self.import_folder_btn.setEnabled(not running)
+        # Training reads the labels at the start; fixing them meanwhile would
+        # credit the next run's changes to this one.
+        self.health_btn.setEnabled(not running and bool(self._store_path))
+        if running and getattr(self, "_fixer", None) is not None:
+            self._fixer.close()
         self.stage_label.setVisible(running)
         self.clock_label.setVisible(running)
         self.estimate_label.setVisible(not running)
         self.watch_btn.setVisible(running or bool(self._rounds))
         if running:
             self.share_box.setVisible(False)
+            self.report_btn.setVisible(False)
         if running:
             self.progress_bar.setValue(0)
             self.round_label.setText("")
@@ -721,9 +819,16 @@ class ObjectTrainingSection(QWidget):
             message += (f". On frames it never trained on it found {last[1]} "
                         f"of {last[2]}")
         message += f". Took {_elapsed(took)}."
-        message += "\nIt is installed and will be used when you run a scan."
-        self._say(message, THEME.success)
+        from modules.vision.training_report import WORSE, verdict_text
+        comparison = getattr(exported, "comparison", None)
+        worse = bool(comparison) and comparison["verdict"] == WORSE
+        if comparison:
+            message += "\n" + verdict_text(comparison)
+        message += ("\nThe model before it stays installed." if worse else
+                    "\nIt is installed. To scan with it, pick it as the object model.")
+        self._say(message, THEME.warning if worse else THEME.success)
         self._last_export = exported
+        self.report_btn.setVisible(bool(getattr(exported, "report_path", "")))
         self.share_box.setVisible(bool(getattr(exported, "onnx_path", "")))
         self._device = None                     # re-probe: speeds were just measured
         self._refresh_estimate()
@@ -1284,6 +1389,29 @@ class TrainingPanel(QWidget):
         layout.addWidget(self._hardware_label())
         layout.addWidget(tabs)
         self.setLayout(layout)
+        self.tabs = tabs
+
+    def check_examples(self, path: str, start: bool = True) -> dict:
+        """Open a file of boxes and its check, as the buttons would. ``start``
+        goes straight to the pictures that wait to be checked, if any."""
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QApplication
+        from modules.vision.training_report import TO_CHECK
+
+        if QApplication.activeModalWidget() is not None:
+            raise RuntimeError("A window in the app is waiting for an answer; close it first.")
+        self.tabs.setCurrentWidget(self.objects)
+        self.objects._load_store(path)
+        self.objects._check_examples()
+        fixer = self.objects._fixer
+        fixer.raise_()
+        fixer.activateWindow()
+        waiting = next((c for c, _ in fixer.fix_buttons if c["kind"] == TO_CHECK), None)
+        if waiting and start:
+            # Later, because it stays open until the person is done.
+            QTimer.singleShot(200, lambda: fixer.fix(waiting))
+        return {"path": path, "findings": [c["name"] for c in fixer.result["checks"]],
+                "started": bool(waiting and start)}
 
     @staticmethod
     def _hardware_label() -> QLabel:
