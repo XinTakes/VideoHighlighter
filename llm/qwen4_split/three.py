@@ -136,7 +136,9 @@ def load_b(d, last, core):
     xml = os.path.join(d, "openvino_language_model.xml"); m = core.read_model(xml); ops = {o.get_friendly_name(): o for o in m.get_ordered_ops()}
     end = f"layers.{last + 1}.attn_hyper_connection.hc_norm/aten::reshape/Reshape"
     hit = [o for n, o in ops.items() if n.endswith(end)]
-    if not hit: return ov_split.load_half(xml, last, "b", core)
+    if not hit:                                                         # the 27B
+        from llm.qwen4_split.dense27 import own_shapes
+        return leaner(ov_split.load_half(xml, last, "b", core, own_shapes))
     vm = moe.var_layers(d, ops); cut = moe._key(hit[0].input_value(0)); out = moe._key(m.get_results()[0].input_value(0))
     m2, shared = moe._piece(m, f"half_b_{last + 1}", set(range(last + 1, len(vm["ssm"]) + len(vm["key"]))), [cut], [out], set(moe.BASE), vm)
     pars = {p.get_friendly_name(): p for p in m2.get_parameters()}; h = pars[cut]; h.output(0).get_tensor().set_names({"hidden"})
@@ -509,17 +511,29 @@ class ThreeChat(SplitChat):
     heat = 0.0
 
     def _guess(self, streams, tok: int, past: int) -> tuple:
-        luck = self.lucks.get() if self.heat > 0 else None      # drawn beforehand: 0.5 ms
-        t0 = time.perf_counter()
-        g = self.helper.guess(streams, tok, self.heat, luck)
-        self.helper_ms.append((time.perf_counter() - t0) * 1000)
+        try:
+            # drawn beforehand: 0.5 ms. Never waited for: this thread is also the one that draws, and after
+            # two guesses that failed it waited for itself for good
+            luck = None
+            if self.heat > 0:
+                try:
+                    luck = self.lucks.get_nowait()
+                except queue.Empty:
+                    luck = self._new_luck()
+            t0 = time.perf_counter()
+            g = self.helper.guess(streams, tok, self.heat, luck)
+            self.helper_ms.append((time.perf_counter() - t0) * 1000)
+        finally:
+            self.helping.submit(self._draw)
         # half A takes it as soon as it is through with ``tok``; after an end there is nothing to write
-        self.helping.submit(self._draw)
         return g, None if g in self.stop else self._send(g, past + 1), luck
 
     def _draw(self) -> None:
         if self.lucks.qsize() < 2:
-            self.lucks.put(np.random.default_rng().gumbel(size=len(self.helper.words)).astype(np.float32))
+            self.lucks.put(self._new_luck())
+
+    def _new_luck(self) -> np.ndarray:
+        return np.random.default_rng().gumbel(size=len(self.helper.words)).astype(np.float32)
 
     def _luck(self, words: np.ndarray, rng) -> np.ndarray:
         luck = super()._luck(words, rng)
@@ -536,7 +550,10 @@ class ThreeChat(SplitChat):
     def _settle(self) -> tuple:
         """The guess in flight, waited for: the connection is shared."""
         job, self.job, self.drew = self.job, None, None
-        if job is None or job.exception() is not None:
+        if job is None:
+            return None, None
+        if job.exception() is not None:                 # only speed is lost, but say so
+            print(time.strftime("%H:%M:%S"), f"a guess failed: {job.exception()!r}", flush=True)
             return None, None
         return job.result()[:2]
 

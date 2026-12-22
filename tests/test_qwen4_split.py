@@ -4,16 +4,22 @@ token, a state that moved on, and the lengths a prompt is read in."""
 from __future__ import annotations
 
 import json
+import queue
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
+from importlib import metadata
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 from llm.ov_split_server import make_handler as endpoint
-from llm.qwen4_split import node, three
+from llm.qwen4_split import node, node_ov, three
 from llm.qwen4_split.server import ForTheEndpoint
 
 
@@ -118,3 +124,81 @@ def test_a_prompt_is_read_whole_in_a_few_known_lengths(start, end):
     assert all(a[1] == b[0] for a, b in zip(pieces, pieces[1:]))
     lengths = {b - a for a, b in pieces}
     assert all(n == three.PROMPT_CHUNK or n < three.STEP or n % three.STEP == 0 for n in lengths)
+
+
+def test_failed_guesses_never_make_the_writing_wait_for_itself():
+    """The thread that guesses also draws the luck it needs: two failed guesses used up what was drawn,
+    and it waited for itself for good."""
+    class Helper:
+        words, asked = np.arange(9), 0
+
+        def guess(self, *_a):
+            self.asked += 1
+            if self.asked <= 3:
+                raise RuntimeError("no guess this time")
+            return 5
+
+    chat = object.__new__(three.ThreeChat)
+    chat.helper, chat.helping, chat.lucks = Helper(), ThreadPoolExecutor(1), queue.SimpleQueue()
+    chat.heat, chat.helper_ms, chat.stop, chat._send = 0.7, [], set(), lambda word, past: word
+    chat._draw(), chat._draw()
+    got = []
+    for past in range(5):
+        chat.job = chat.helping.submit(chat._guess, None, 1, past)
+        chat.job.exception(timeout=5)
+        got.append(chat._settle()[0])
+    assert got == [None, None, None, 5, 5]
+
+
+class _TagTok(_Tok):
+    """Counts the thinking tags as control tokens, as Qwen 4's tokenizer does."""
+    tags = {1: "<think>", 2: "</think>", 3: "<tool_call>", 4: "</tool_call>", 5: "<|im_end|>"}
+    all_special_ids = list(tags)
+
+    def convert_tokens_to_ids(self, words):
+        return [next(i for i, w in self.tags.items() if w == word) for word in words]
+
+    def decode(self, ids, skip_special_tokens=True):
+        return "".join(self.tags.get(i) or chr(i) for i in ids if not (skip_special_tokens and i in self.tags))
+
+
+@pytest.mark.parametrize("think,text", [(True, "hm</think>Yes"), (False, "hmYes")])
+def test_a_thought_keeps_its_tags_only_when_thinking_was_asked_for(think, text):
+    class Chat(three.SplitChat):
+        def __init__(self):
+            self.tok = _TagTok()
+
+        def generate(self, messages, max_new, temperature, on_token=None):
+            out = []
+            for i in [ord("h"), ord("m"), 2, ord("Y"), ord("e"), ord("s"), 5]:
+                out.append(i)
+                on_token(out)
+            return {"why": "stop"}
+
+    chat, got = Chat(), []
+    r = ForTheEndpoint(chat).generate([], on_text=got.append, enable_thinking=think)
+    assert chat.think is think and r["text"] == "".join(got) == text
+
+
+def _installed(name: str) -> bool:
+    try:
+        return bool(metadata.version(name))
+    except metadata.PackageNotFoundError:
+        return False
+
+
+@pytest.mark.skipif(not _installed("openvino"), reason="needs OpenVINO itself")
+def test_the_27b_goes_back_from_wrong_guesses_and_to_a_kept_start():
+    r = subprocess.run([sys.executable, str(Path(__file__).with_name("split27_undo.py"))],
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0 and "went back and on" in r.stdout, r.stderr
+
+
+def test_a_model_with_experts_must_say_how_many_layers_stay_whole(tmp_path, monkeypatch, capsys):
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": {"num_experts": 256}}), encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["node_ov", str(tmp_path), "--last", "28"])
+    with pytest.raises(SystemExit):
+        node_ov.main()
+    assert "--whole" in capsys.readouterr().err
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": {}}), encoding="utf-8")
+    assert not node_ov.has_experts(str(tmp_path))
